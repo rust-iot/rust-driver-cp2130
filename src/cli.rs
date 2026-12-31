@@ -3,46 +3,36 @@
 //!
 //! Copyright 2019 Ryan Kurte
 
-extern crate clap;
-use clap::Parser;
-
-#[macro_use]
-extern crate log;
-extern crate simplelog;
-use simplelog::{LevelFilter, TermLogger, TerminalMode};
+use clap::{Args, Parser, Subcommand};
+use embedded_hal::spi::SpiDevice;
+use tracing::{Level, debug, error, info};
+use tracing_subscriber::{FmtSubscriber, filter::EnvFilter};
 
 use driver_cp2130::prelude::*;
 
-extern crate embedded_hal;
-use embedded_hal::spi::*;
-
-extern crate hex;
-extern crate rand;
-use crate::rand::Rng;
-
 #[derive(Debug, Parser)]
-#[clap(name = "cp2130-util")]
+#[command(name = "cp2130-util")]
 /// CP2130 Utility
 pub struct Options {
-    #[clap(subcommand)]
+    #[command(subcommand)]
     pub command: Command,
 
-    #[clap(flatten)]
+    #[command(flatten)]
     pub filter: Filter,
 
-    #[clap(flatten)]
+    #[command(flatten)]
     pub options: UsbOptions,
 
-    #[clap(long, default_value = "0")]
+    #[arg(long, default_value = "0")]
     /// Device index (to select from multiple devices)
     pub index: usize,
 
-    #[clap(long = "log-level", default_value = "info")]
-    /// Enable verbose logging
-    pub level: LevelFilter,
+    #[arg(long = "log-level", default_value = "info")]
+    /// Log level (error, warn, info, debug, trace)
+    pub level: Level,
 }
 
-#[derive(Debug, Parser)]
+#[derive(Debug, Subcommand)]
 pub enum Command {
     /// Fetch the chip version
     Version,
@@ -50,68 +40,68 @@ pub enum Command {
     Info,
     /// Set a GPIO output
     SetOutput {
-        #[clap(long, default_value = "6")]
+        #[arg(long, default_value = "6")]
         /// GPIO pin index
         pin: u8,
 
-        #[clap(long, default_value = "push-pull")]
+        #[arg(long, default_value = "push-pull")]
         /// GPIO pin mode to set (input, open drain, push-pull)
         mode: GpioMode,
 
-        #[clap(default_value = "high")]
+        #[arg(default_value = "high")]
         /// GPIO pin state (high, low)
         state: GpioLevel,
     },
     /// Read a GPIO input
     ReadInput {
-        #[clap(long, default_value = "6")]
+        #[arg(long, default_value = "6")]
         /// GPIO pin index
         pin: u8,
 
-        #[clap(long)]
+        #[arg(long)]
         /// GPIO pin mode to set
         mode: Option<GpioMode>,
     },
     /// Transfer (write-read) to an attached SPI device
     SpiTransfer {
-        #[clap(value_parser=parse_hex_str)]
+        #[arg(value_parser = parse_hex_str)]
         /// Data to write (in hex)
         data: Data,
 
-        #[clap(flatten)]
+        #[command(flatten)]
         spi_opts: SpiOpts,
     },
     /// Write to an attached SPI device
     SpiWrite {
-        #[clap(value_parser=parse_hex_str)]
+        #[arg(value_parser = parse_hex_str)]
         /// Data to write (in hex)
         data: Data,
 
-        #[clap(flatten)]
+        #[command(flatten)]
         spi_opts: SpiOpts,
     },
     /// Test interaction with the CP2130 device
     Test(TestOpts),
 }
 
-#[derive(Clone, Debug, PartialEq, Parser)]
+#[derive(Clone, Debug, PartialEq, Args)]
 pub struct SpiOpts {
-    #[clap(long, default_value = "0")]
+    #[arg(long, default_value = "0")]
     /// SPI Channel
     channel: u8,
 
-    #[clap(long, default_value = "0")]
+    #[arg(long, default_value = "0")]
     /// SPI CS gpio index
     cs_pin: u8,
 }
 
-#[derive(Debug, Parser)]
+#[derive(Debug, Args)]
 pub struct TestOpts {
-    #[clap(long, default_value = "0")]
+    #[arg(long, default_value = "0")]
     /// Pin for GPIO write
     write_pin: u8,
 
-    #[clap(long, default_value = "1")]
+    #[arg(long, default_value = "1")]
     /// Pin for GPIO read
     read_pin: u8,
 }
@@ -125,13 +115,15 @@ fn parse_hex_str(src: &str) -> Result<Vec<u8>, hex::FromHexError> {
 fn main() {
     let opts = Options::parse();
 
-    // Setup logging
-    TermLogger::init(
-        opts.level,
-        simplelog::Config::default(),
-        TerminalMode::Mixed,
-    )
-    .unwrap();
+    // Setup logging, `RUST_LOG` directives apply on top of the requested level
+    let filter = EnvFilter::from_default_env()
+        .add_directive(format!("driver_cp2130={}", opts.level).parse().unwrap())
+        .add_directive(format!("cp2130_util={}", opts.level).parse().unwrap());
+
+    let _ = FmtSubscriber::builder()
+        .with_env_filter(filter)
+        .without_time()
+        .try_init();
 
     // Find matching devices
     let (device, descriptor) = Manager::device(opts.filter, opts.index).unwrap();
@@ -207,7 +199,7 @@ fn run_tests(cp2130: &mut Cp2130, opts: &TestOpts) {
         .set_gpio_mode_level(opts.write_pin, GpioMode::PushPull, GpioLevel::Low)
         .unwrap();
     let v = cp2130.get_gpio_level(opts.read_pin).unwrap();
-    if v != false {
+    if v {
         error!("GPIO read error");
     }
 
@@ -215,7 +207,7 @@ fn run_tests(cp2130: &mut Cp2130, opts: &TestOpts) {
         .set_gpio_mode_level(opts.write_pin, GpioMode::PushPull, GpioLevel::High)
         .unwrap();
     let v = cp2130.get_gpio_level(opts.read_pin).unwrap();
-    if v != true {
+    if !v {
         error!("GPIO read error");
     }
 
@@ -223,8 +215,7 @@ fn run_tests(cp2130: &mut Cp2130, opts: &TestOpts) {
 
     info!("Testing SPI write (short)");
 
-    let mut rng = rand::thread_rng();
-    let data: Vec<u8> = (0..34).map(|_| rng.gen()).collect();
+    let data: Vec<u8> = (0..34).map(|_| rand::random()).collect();
 
     cp2130.spi_write(&data).unwrap();
 
@@ -232,8 +223,7 @@ fn run_tests(cp2130: &mut Cp2130, opts: &TestOpts) {
 
     info!("Testing SPI write (long)");
 
-    let mut rng = rand::thread_rng();
-    let data: Vec<u8> = (0..300).map(|_| rng.gen()).collect();
+    let data: Vec<u8> = (0..300).map(|_| rand::random()).collect();
 
     cp2130.spi_write(&data).unwrap();
 
@@ -241,13 +231,12 @@ fn run_tests(cp2130: &mut Cp2130, opts: &TestOpts) {
 
     info!("Testing SPI transfer (short)");
 
-    let mut rng = rand::thread_rng();
-    let data: Vec<u8> = (0..34).map(|_| rng.gen()).collect();
+    let data: Vec<u8> = (0..34).map(|_| rand::random()).collect();
     let mut buff = vec![0u8; data.len()];
 
     cp2130.spi_write_read(&data, &mut buff).unwrap();
 
-    if &data != &buff {
+    if data != buff {
         error!("SPI transfer (short) error ({:?} vs. {:?})", data, buff);
     }
 
@@ -255,13 +244,12 @@ fn run_tests(cp2130: &mut Cp2130, opts: &TestOpts) {
 
     info!("Testing SPI transfer (long)");
 
-    let mut rng = rand::thread_rng();
-    let data: Vec<u8> = (0..300).map(|_| rng.gen()).collect();
+    let data: Vec<u8> = (0..300).map(|_| rand::random()).collect();
     let mut buff = vec![0u8; data.len()];
 
     cp2130.spi_write_read(&data, &mut buff).unwrap();
 
-    if &data != &buff {
+    if data != buff {
         error!("SPI transfer (long) error ({:?} vs. {:?})", data, buff);
     }
 

@@ -1,4 +1,3 @@
-extern crate driver_cp2130;
 use driver_cp2130::prelude::*;
 
 #[test]

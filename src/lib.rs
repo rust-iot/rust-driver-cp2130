@@ -250,9 +250,9 @@ impl embedded_hal::spi::SpiDevice<u8> for Spi {
             }
         }
 
-        // Clear CS if enabled
+        // Deassert CS if available
         if let Some(cs) = self.cs {
-            i.set_gpio_mode_level(cs, GpioMode::PushPull, GpioLevel::Low)?;
+            i.set_gpio_mode_level(cs, GpioMode::PushPull, GpioLevel::High)?;
         }
 
         Ok(())

@@ -1,17 +1,26 @@
-//! Test ssd1306 on linux with cp2130 usb to spi bridge.
+//! Test ssd1306 with cp2130 usb to spi bridge.
+
+use std::{thread, time::Duration};
 
 use driver_cp2130::prelude::*;
 
 use embedded_graphics::{
-    mono_font::{ascii::FONT_6X10, MonoTextStyle},
+    mono_font::{MonoTextStyle, ascii::FONT_6X10},
     pixelcolor::BinaryColor,
     prelude::*,
     text::Text,
 };
-use linux_embedded_hal::Delay;
+use embedded_hal::delay::DelayNs;
+use ssd1306::{Ssd1306, prelude::*};
 
-use embedded_hal_compat::ReverseCompat as _;
-use ssd1306::{prelude::*, Ssd1306};
+/// Blocking delay using the host OS
+struct Delay;
+
+impl DelayNs for Delay {
+    fn delay_ns(&mut self, ns: u32) {
+        thread::sleep(Duration::from_nanos(ns as u64));
+    }
+}
 
 fn main() {
     // Find matching devices
@@ -20,23 +29,24 @@ fn main() {
     // Create CP2130 connection
     let cp2130 = Cp2130::new(device, descriptor, UsbOptions::default()).unwrap();
 
-    let spi = cp2130.spi(1, SpiConfig::default()).unwrap();
+    // Display CS is expected to be tied low, so no CS pin is managed here
+    let spi = cp2130.spi(1, SpiConfig::default(), None).unwrap();
 
     let dc = cp2130
         .gpio_out(0, GpioMode::PushPull, GpioLevel::Low)
         .unwrap();
 
-    let rst = cp2130
+    let mut rst = cp2130
         .gpio_out(1, GpioMode::PushPull, GpioLevel::Low)
         .unwrap();
 
-    let mut delay = Delay {};
+    let mut delay = Delay;
 
-    let interface = SPIInterfaceNoCS::new(spi.reverse(), dc.reverse());
+    let interface = SPIInterface::new(spi, dc);
     let mut disp = Ssd1306::new(interface, DisplaySize128x64, DisplayRotation::Rotate0)
         .into_buffered_graphics_mode();
 
-    disp.reset(&mut rst.reverse(), &mut delay).unwrap();
+    disp.reset(&mut rst, &mut delay).unwrap();
     disp.init().unwrap();
 
     let text_style = MonoTextStyle::new(&FONT_6X10, BinaryColor::On);
@@ -51,5 +61,7 @@ fn main() {
 
     disp.flush().unwrap();
 
-    loop {}
+    loop {
+        thread::sleep(Duration::from_secs(1));
+    }
 }

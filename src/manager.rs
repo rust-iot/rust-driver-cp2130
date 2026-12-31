@@ -3,6 +3,8 @@
 //!
 //! Copyright 2019 Ryan Kurte
 
+use std::sync::LazyLock;
+
 pub use rusb::{
     Context as UsbContext, Device as UsbDevice, DeviceDescriptor, DeviceList, UsbContext as _,
 };
@@ -13,17 +15,13 @@ use std::num::ParseIntError;
 #[cfg(feature = "clap")]
 use clap::Parser;
 
-use log::{debug, error, trace};
+use tracing::{debug, error, trace};
 
-use crate::device::{PID, VID};
 use crate::Error;
+use crate::device::{PID, VID};
 
-lazy_static::lazy_static! {
-    // LibUSB context created automagically
-    static ref CONTEXT: UsbContext = {
-        UsbContext::new().unwrap()
-    };
-}
+/// LibUSB context, created on first use
+static CONTEXT: LazyLock<UsbContext> = LazyLock::new(|| UsbContext::new().unwrap());
 
 /// Manager object maintains libusb context and provides
 /// methods for connecting to matching devices
@@ -34,11 +32,11 @@ pub struct Manager {
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "clap", derive(Parser))]
 pub struct Filter {
-    #[cfg_attr(feature = "clap", clap(long, default_value="10c4", value_parser=parse_hex))]
+    #[cfg_attr(feature = "clap", arg(long, default_value = "10c4", value_parser = parse_hex))]
     /// Device Vendor ID (VID) in hex
     pub vid: u16,
 
-    #[cfg_attr(feature = "clap", clap(long, default_value="87a0", value_parser=parse_hex))]
+    #[cfg_attr(feature = "clap", arg(long, default_value = "87a0", value_parser = parse_hex))]
     /// Device Product ID (PID) in hex
     pub pid: u16,
 }
@@ -106,7 +104,7 @@ impl Manager {
         let mut matches = Self::devices_filtered(filter)?;
 
         // Check index is valid
-        if matches.len() < index || matches.len() == 0 {
+        if index >= matches.len() {
             error!(
                 "Device index ({}) exceeds number of discovered devices ({})",
                 index,
@@ -117,5 +115,28 @@ impl Manager {
 
         // Return match
         Ok(matches.remove(index))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_default() {
+        assert_eq!(
+            Filter::default(),
+            Filter {
+                vid: 0x10c4,
+                pid: 0x87a0
+            }
+        );
+    }
+
+    #[cfg(feature = "clap")]
+    #[test]
+    fn filter_parse_hex() {
+        assert_eq!(parse_hex("87a0"), Ok(0x87a0));
+        assert!(parse_hex("zzzz").is_err());
     }
 }
