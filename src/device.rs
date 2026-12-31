@@ -7,15 +7,15 @@ use std::str::FromStr;
 use std::time::{Duration, SystemTime};
 
 use bitflags::bitflags;
-use byteorder::{ByteOrder, BE, LE};
-use log::{debug, error, trace};
+use byteorder::{BE, ByteOrder, LE};
+use tracing::{debug, error, trace};
 
 use rusb::{
     Context as UsbContext, Device as UsbDevice, DeviceDescriptor, DeviceHandle, Direction,
     TransferType,
 };
 
-use embedded_hal::spi::{Mode as SpiMode, Phase, Polarity, MODE_0};
+use embedded_hal::spi::{MODE_0, Mode as SpiMode, Phase, Polarity};
 
 use crate::Error;
 
@@ -59,6 +59,7 @@ pub const PID: u16 = 0x87a0;
 
 bitflags!(
     /// USB request type flags
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct RequestType: u8 {
         const HOST_TO_DEVICE = 0b0000_0000;
         const DEVICE_TO_HOST = 0b1000_0000;
@@ -77,6 +78,7 @@ bitflags!(
 bitflags!(
     /// Gpio PIN masks for multiple pin operations
     /// The endianness of this varies depending on where it is used...
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct GpioLevels: u16 {
         const GPIO_10 = (1 << 14);
         const GPIO_9  = (1 << 13);
@@ -109,9 +111,9 @@ impl FromStr for GpioMode {
             "input" => Ok(Self::Input),
             "open-drain" => Ok(Self::OpenDrain),
             "push-pull" => Ok(Self::PushPull),
-            _ => Err(format!(
-                "Unrecognised GPIO mode, try 'input', 'open-drain', or 'push-pull'"
-            )),
+            _ => {
+                Err("Unrecognised GPIO mode, try 'input', 'open-drain', or 'push-pull'".to_string())
+            }
         }
     }
 }
@@ -130,7 +132,7 @@ impl FromStr for GpioLevel {
         match s {
             "1" | "true" | "high" => Ok(Self::High),
             "0" | "false" | "low" => Ok(Self::Low),
-            _ => Err(format!("Unrecognised GPIO level, try 'high' or 'low'")),
+            _ => Err("Unrecognised GPIO level, try 'high' or 'low'".to_string()),
         }
     }
 }
@@ -177,11 +179,11 @@ struct Endpoint {
 #[derive(Debug, PartialEq, Clone)]
 #[cfg_attr(feature = "clap", derive(clap::Parser))]
 pub struct UsbOptions {
-    #[cfg_attr(feature = "clap", clap(long))]
+    #[cfg_attr(feature = "clap", arg(long))]
     /// Detach kernel driver if required
     pub detach_kernel_driver: bool,
 
-    #[cfg_attr(feature = "clap", clap(long))]
+    #[cfg_attr(feature = "clap", arg(long))]
     /// Attempt to claim interface
     pub claim_interface: bool,
 }
@@ -190,19 +192,10 @@ impl Default for UsbOptions {
     /// Generate os-specific defaults for connection options
     fn default() -> Self {
         Self {
-            #[cfg(target_os = "linux")]
-            detach_kernel_driver: true,
-            #[cfg(target_os = "windows")]
-            detach_kernel_driver: false,
-            #[cfg(target_os = "macos")]
-            detach_kernel_driver: true,
-
-            #[cfg(target_os = "linux")]
-            claim_interface: false,
-            #[cfg(target_os = "windows")]
-            claim_interface: true,
-            #[cfg(target_os = "macos")]
-            claim_interface: true,
+            // Windows has no kernel driver to detach
+            detach_kernel_driver: !cfg!(target_os = "windows"),
+            // Linux works without claiming the interface
+            claim_interface: !cfg!(target_os = "linux"),
         }
     }
 }
@@ -217,7 +210,7 @@ impl Inner {
         let timeout = Duration::from_millis(200);
 
         // Fetch device handle
-        let mut handle = match device.open() {
+        let handle = match device.open() {
             Ok(v) => v,
             Err(e) => {
                 error!("Opening device: {}", e);
@@ -236,7 +229,7 @@ impl Inner {
         trace!("Languages: {:?}", languages);
 
         // Check a language is available
-        if languages.len() == 0 {
+        if languages.is_empty() {
             return Err(Error::NoLanguages);
         }
 
@@ -421,6 +414,7 @@ pub const CPOL_TRAILING: u8 = 0 << 5;
 
 bitflags!(
     /// Mask for delay configuration
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct DelayMask: u8 {
         const CS_TOGGLE      = 1 << 3;
         const PRE_DEASSERT   = 1 << 2;
@@ -622,7 +616,7 @@ impl Inner {
 
         cmd[2] = TransferCommand::Write as u8;
         LE::write_u32(&mut cmd[4..], buff.len() as u32);
-        (&mut cmd[8..]).copy_from_slice(buff);
+        cmd[8..].copy_from_slice(buff);
 
         let t = self.spi_clock.transfer_time(buff.len() as u64);
         trace!("SPI write (cmd: {:?} time: {} us)", cmd, t.as_micros());
@@ -661,7 +655,7 @@ impl Inner {
         // At the moment the read buffer will probably be overwritten
         cmd[2] = TransferCommand::WriteRead as u8;
         LE::write_u32(&mut cmd[4..], buff_out.len() as u32);
-        (&mut cmd[8..]).copy_from_slice(buff_out);
+        cmd[8..].copy_from_slice(buff_out);
 
         let total_time = self.spi_clock.transfer_time(buff_out.len() as u64);
         trace!(
@@ -745,10 +739,7 @@ impl Inner {
 
         trace!(
             "GPIO set pin: {} mode: {:?} level: {:?} (cmd: {:?})",
-            pin,
-            mode,
-            level,
-            cmd
+            pin, mode, level, cmd
         );
 
         self.handle.write_control(
@@ -806,5 +797,74 @@ impl Inner {
         };
 
         Ok(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spi_clock_from_baud() {
+        let clocks = [
+            (12_000_000, SpiClock::Clock12Mhz),
+            (6_000_000, SpiClock::Clock6MHz),
+            (3_000_000, SpiClock::Clock3MHz),
+            (1_500_000, SpiClock::Clock1_5MHz),
+            (750_000, SpiClock::Clock750KHz),
+            (375_000, SpiClock::Clock375MHz),
+        ];
+
+        for (baud, clock) in clocks {
+            assert_eq!(SpiClock::try_from(baud).unwrap(), clock);
+            assert_eq!(clock.freq(), baud as u64);
+        }
+
+        assert!(matches!(
+            SpiClock::try_from(1_000_000),
+            Err(Error::InvalidBaud)
+        ));
+    }
+
+    #[test]
+    fn spi_clock_transfer_time() {
+        // 3 bytes at 12MHz is 2us on the wire, plus the fixed operation delay
+        assert_eq!(
+            SpiClock::Clock12Mhz.transfer_time(3),
+            Duration::from_micros(2 + SPI_OP_DELAY_US)
+        );
+
+        // 64 bytes at 375kHz
+        assert_eq!(
+            SpiClock::Clock375MHz.transfer_time(64),
+            Duration::from_micros(64 * 8 * 1_000_000 / 375_000 + SPI_OP_DELAY_US)
+        );
+    }
+
+    #[test]
+    fn gpio_mode_from_str() {
+        assert_eq!("input".parse(), Ok(GpioMode::Input));
+        assert_eq!("open-drain".parse(), Ok(GpioMode::OpenDrain));
+        assert_eq!("push-pull".parse(), Ok(GpioMode::PushPull));
+        assert!("floating".parse::<GpioMode>().is_err());
+    }
+
+    #[test]
+    fn gpio_level_from_str() {
+        for s in ["1", "true", "high"] {
+            assert_eq!(s.parse(), Ok(GpioLevel::High));
+        }
+        for s in ["0", "false", "low"] {
+            assert_eq!(s.parse(), Ok(GpioLevel::Low));
+        }
+        assert!("z".parse::<GpioLevel>().is_err());
+    }
+
+    #[test]
+    fn gpio_levels_from_bits() {
+        let levels = GpioLevels::from_bits_truncate(0b0100_0000_0000_1000);
+
+        assert_eq!(levels, GpioLevels::GPIO_10 | GpioLevels::GPIO_0);
+        assert!(!levels.contains(GpioLevels::GPIO_5));
     }
 }
